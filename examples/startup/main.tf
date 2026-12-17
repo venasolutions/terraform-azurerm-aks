@@ -1,3 +1,12 @@
+data "azapi_client_config" "current" {}
+
+resource "azapi_resource_action" "register_encryption_at_host" {
+  type        = "Microsoft.Compute/features@2021-07-01"
+  resource_id = "/subscriptions/${data.azapi_client_config.current.subscription_id}/providers/Microsoft.Features/providers/Microsoft.Compute/features/EncryptionAtHost"
+  action      = "register"
+  method      = "POST"
+}
+
 resource "random_id" "prefix" {
   byte_length = 8
 }
@@ -41,13 +50,11 @@ module "aks" {
   prefix                    = random_id.name.hex
   rbac_aad_tenant_id        = data.azurerm_client_config.current.tenant_id
   resource_group_name       = local.resource_group.name
-  kubernetes_version        = "1.30" # don't specify the patch version!
+  kubernetes_version        = "1.33" # don't specify the patch version!
   automatic_channel_upgrade = "patch"
-  agents_availability_zones = ["1", "2"]
-  agents_count              = null
-  agents_max_count          = 2
+  agents_availability_zones = ["1"]
+  agents_count              = 2
   agents_max_pods           = 100
-  agents_min_count          = 1
   agents_pool_name          = "testnodepool"
   agents_pool_linux_os_configs = [
     {
@@ -69,7 +76,7 @@ module "aks" {
     sgx_quote_helper_enabled = true
   }
   disk_encryption_set_id  = azurerm_disk_encryption_set.des.id
-  auto_scaling_enabled    = true
+  auto_scaling_enabled    = false
   host_encryption_enabled = true
   green_field_application_gateway_for_ingress = {
     name        = "${random_id.prefix.hex}-agw"
@@ -111,6 +118,10 @@ module "aks" {
   vnet_subnet = {
     id = azurerm_subnet.test.id
   }
+  node_provisioning_profile = {
+    mode               = "Auto"
+    default_node_pools = "Auto"
+  }
 
   agents_labels = {
     "node1" : "label1"
@@ -119,6 +130,7 @@ module "aks" {
     "Agent" : "agentTag"
   }
   depends_on = [
+    azapi_resource_action.register_encryption_at_host,
     azurerm_subnet.test,
   ]
 }

@@ -1,3 +1,12 @@
+data "azapi_client_config" "current" {}
+
+resource "azapi_resource_action" "register_encryption_at_host" {
+  type        = "Microsoft.Compute/features@2021-07-01"
+  resource_id = "/subscriptions/${data.azapi_client_config.current.subscription_id}/providers/Microsoft.Features/providers/Microsoft.Compute/features/EncryptionAtHost"
+  action      = "register"
+  method      = "POST"
+}
+
 resource "random_id" "prefix" {
   byte_length = 8
 }
@@ -50,7 +59,7 @@ module "aks" {
   prefix                    = "prefix-${random_id.prefix.hex}"
   resource_group_name       = local.resource_group.name
   location                  = local.resource_group.location
-  kubernetes_version        = "1.30" # don't specify the patch version!
+  kubernetes_version        = "1.33" # don't specify the patch version!
   automatic_channel_upgrade = "patch"
   attached_acr_id_map = {
     example = azurerm_container_registry.example.id
@@ -63,4 +72,8 @@ module "aks" {
   vnet_subnet = {
     id = azurerm_subnet.test.id
   }
+
+  depends_on = [
+    azapi_resource_action.register_encryption_at_host,
+  ]
 }

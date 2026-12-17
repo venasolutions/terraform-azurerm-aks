@@ -17,6 +17,7 @@ resource "azurerm_kubernetes_cluster" "main" {
   automatic_upgrade_channel           = var.automatic_channel_upgrade
   azure_policy_enabled                = var.azure_policy_enabled
   cost_analysis_enabled               = var.cost_analysis_enabled
+  custom_ca_trust_certificates_base64 = var.custom_ca_trust_certificates_base64
   disk_encryption_set_id              = var.disk_encryption_set_id
   dns_prefix                          = var.prefix
   dns_prefix_private_cluster          = var.dns_prefix_private_cluster
@@ -517,6 +518,14 @@ resource "azurerm_kubernetes_cluster" "main" {
       internal_ingress_gateway_enabled = var.service_mesh_profile.internal_ingress_gateway_enabled
     }
   }
+  dynamic "node_provisioning_profile" {
+    for_each = var.node_provisioning_profile == null ? [] : [var.node_provisioning_profile]
+
+    content {
+      mode               = node_provisioning_profile.value.mode
+      default_node_pools = node_provisioning_profile.value.default_node_pools
+    }
+  }
   dynamic "service_principal" {
     for_each = var.client_id != "" && var.client_secret != "" ? ["service_principal"] : []
 
@@ -549,7 +558,8 @@ resource "azurerm_kubernetes_cluster" "main" {
     for_each = var.web_app_routing == null ? [] : ["web_app_routing"]
 
     content {
-      dns_zone_ids = var.web_app_routing.dns_zone_ids
+      dns_zone_ids             = var.web_app_routing.dns_zone_ids
+      default_nginx_controller = var.web_app_routing.default_nginx_controller
     }
   }
   dynamic "workload_autoscaler_profile" {
@@ -648,6 +658,14 @@ resource "azurerm_kubernetes_cluster" "main" {
       error_message = "Autoscaling on default node pools is only supported when the Kubernetes Cluster is using Virtual Machine Scale Sets type nodes."
     }
     precondition {
+      condition     = var.auto_scaling_enabled == true || try(var.agents_count, 0) >= 1
+      error_message = "`agents_count` must be set to a value >= 1 when `auto_scaling_enabled` is `false`."
+    }
+    precondition {
+      condition     = var.node_provisioning_profile == null || try(var.node_provisioning_profile.mode, null) != "Auto" || var.auto_scaling_enabled != true
+      error_message = "`auto_scaling_enabled` must be `false` when `node_provisioning_profile.mode` is set to `Auto`."
+    }
+    precondition {
       condition     = var.brown_field_application_gateway_for_ingress == null || var.green_field_application_gateway_for_ingress == null
       error_message = "Either one of `var.brown_field_application_gateway_for_ingress` or `var.green_field_application_gateway_for_ingress` must be `null`."
     }
@@ -664,8 +682,8 @@ resource "azurerm_kubernetes_cluster" "main" {
       error_message = "A user assigned identity or a service principal must be used when using a custom private dns zone"
     }
     precondition {
-      condition     = var.private_dns_zone_id == null ? true : (anytrue([for r in local.valid_private_dns_zone_regexs : try(regex(r, local.private_dns_zone_name) == local.private_dns_zone_name, false)]))
-      error_message = "According to the [document](https://learn.microsoft.com/en-us/azure/aks/private-clusters?tabs=azure-portal#configure-a-private-dns-zone), the private DNS zone must be in one of the following format: `privatelink.<region>.azmk8s.io`, `<subzone>.privatelink.<region>.azmk8s.io`, `private.<region>.azmk8s.io`, `<subzone>.private.<region>.azmk8s.io`"
+      condition     = (var.private_dns_zone_id == null || var.private_dns_zone_id == "None" || var.private_dns_zone_id == "System") ? true : (anytrue([for r in local.valid_private_dns_zone_regexs : try(regex(r, local.private_dns_zone_name) == local.private_dns_zone_name, false)]))
+      error_message = "The private_dns_zone_id must be either null, \"None\", \"System\", or a valid private DNS zone resource ID. Valid DNS zone formats are: `privatelink.<region>.azmk8s.io`, `<subzone>.privatelink.<region>.azmk8s.io`, `private.<region>.azmk8s.io`, `<subzone>.private.<region>.azmk8s.io`"
     }
   }
 }
@@ -700,7 +718,7 @@ resource "time_sleep" "interval_before_cluster_update" {
 
 resource "azapi_update_resource" "aks_cluster_post_create" {
   resource_id = azurerm_kubernetes_cluster.main.id
-  type        = "Microsoft.ContainerService/managedClusters@2024-02-01"
+  type        = "Microsoft.ContainerService/managedClusters@${local.aks_api_version}"
   body = {
     properties = {
       kubernetesVersion = var.kubernetes_version
@@ -729,7 +747,7 @@ resource "azapi_update_resource" "aks_cluster_http_proxy_config_no_proxy" {
   count = can(var.http_proxy_config.no_proxy[0]) ? 1 : 0
 
   resource_id = azurerm_kubernetes_cluster.main.id
-  type        = "Microsoft.ContainerService/managedClusters@2024-02-01"
+  type        = "Microsoft.ContainerService/managedClusters@${local.aks_api_version}"
   body = {
     properties = {
       httpProxyConfig = {
@@ -743,5 +761,117 @@ resource "azapi_update_resource" "aks_cluster_http_proxy_config_no_proxy" {
   lifecycle {
     ignore_changes       = all
     replace_triggered_by = [null_resource.http_proxy_config_no_proxy_keeper[0].id]
+  }
+}
+
+# LocalDNS configuration trigger resource — one keeper per node pool entry
+resource "null_resource" "local_dns_config_keeper" {
+  for_each = var.local_dns_config != null ? var.local_dns_config : {}
+
+  triggers = {
+    local_dns_config = jsonencode(each.value)
+  }
+}
+
+# Apply LocalDNS configuration using azapi — one resource per node pool entry
+resource "azapi_update_resource" "aks_cluster_local_dns_config" {
+  for_each = var.local_dns_config != null ? var.local_dns_config : {}
+
+  resource_id = try(
+    azurerm_kubernetes_cluster_node_pool.node_pool_create_before_destroy[each.key].id,
+    azurerm_kubernetes_cluster_node_pool.node_pool_create_after_destroy[each.key].id,
+  )
+  type = "Microsoft.ContainerService/managedClusters/agentPools@${local.aks_api_version}"
+  body = {
+    properties = {
+      localDNSProfile = {
+        mode = each.value.mode
+        vnetDNSOverrides = each.value.vnet_dns_overrides != null ? {
+          for zone, cfg in each.value.vnet_dns_overrides : zone => {
+            queryLogging                = cfg.query_logging
+            protocol                    = cfg.protocol
+            forwardDestination          = cfg.forward_destination
+            forwardPolicy               = cfg.forward_policy
+            maxConcurrent               = cfg.max_concurrent
+            cacheDurationInSeconds      = cfg.cache_duration_in_seconds
+            serveStaleDurationInSeconds = cfg.serve_stale_duration_in_seconds
+            serveStale                  = cfg.serve_stale
+          }
+        } : null
+        kubeDNSOverrides = each.value.kube_dns_overrides != null ? {
+          for zone, cfg in each.value.kube_dns_overrides : zone => {
+            queryLogging                = cfg.query_logging
+            protocol                    = cfg.protocol
+            forwardDestination          = cfg.forward_destination
+            forwardPolicy               = cfg.forward_policy
+            maxConcurrent               = cfg.max_concurrent
+            cacheDurationInSeconds      = cfg.cache_duration_in_seconds
+            serveStaleDurationInSeconds = cfg.serve_stale_duration_in_seconds
+            serveStale                  = cfg.serve_stale
+          }
+        } : null
+      }
+    }
+  }
+
+  depends_on = [azapi_update_resource.aks_cluster_post_create]
+
+  lifecycle {
+    ignore_changes       = all
+    replace_triggered_by = [null_resource.local_dns_config_keeper[each.key].id]
+  }
+}
+# LocalDNS configuration trigger resource for the default (system) node pool
+resource "null_resource" "agents_pool_local_dns_config_keeper" {
+  count = var.agents_pool_local_dns_config != null ? 1 : 0
+
+  triggers = {
+    local_dns_config = jsonencode(var.agents_pool_local_dns_config)
+  }
+}
+
+# Apply LocalDNS configuration to the default node pool
+resource "azapi_update_resource" "aks_cluster_agents_pool_local_dns_config" {
+  count = var.agents_pool_local_dns_config != null ? 1 : 0
+
+  resource_id = "${azurerm_kubernetes_cluster.main.id}/agentPools/${var.agents_pool_name}"
+  type        = "Microsoft.ContainerService/managedClusters/agentPools@${local.aks_api_version}"
+  body = {
+    properties = {
+      localDNSProfile = {
+        mode = var.agents_pool_local_dns_config.mode
+        vnetDNSOverrides = var.agents_pool_local_dns_config.vnet_dns_overrides != null ? {
+          for zone, cfg in var.agents_pool_local_dns_config.vnet_dns_overrides : zone => {
+            queryLogging                = cfg.query_logging
+            protocol                    = cfg.protocol
+            forwardDestination          = cfg.forward_destination
+            forwardPolicy               = cfg.forward_policy
+            maxConcurrent               = cfg.max_concurrent
+            cacheDurationInSeconds      = cfg.cache_duration_in_seconds
+            serveStaleDurationInSeconds = cfg.serve_stale_duration_in_seconds
+            serveStale                  = cfg.serve_stale
+          }
+        } : null
+        kubeDNSOverrides = var.agents_pool_local_dns_config.kube_dns_overrides != null ? {
+          for zone, cfg in var.agents_pool_local_dns_config.kube_dns_overrides : zone => {
+            queryLogging                = cfg.query_logging
+            protocol                    = cfg.protocol
+            forwardDestination          = cfg.forward_destination
+            forwardPolicy               = cfg.forward_policy
+            maxConcurrent               = cfg.max_concurrent
+            cacheDurationInSeconds      = cfg.cache_duration_in_seconds
+            serveStaleDurationInSeconds = cfg.serve_stale_duration_in_seconds
+            serveStale                  = cfg.serve_stale
+          }
+        } : null
+      }
+    }
+  }
+
+  depends_on = [azapi_update_resource.aks_cluster_post_create]
+
+  lifecycle {
+    ignore_changes       = all
+    replace_triggered_by = [null_resource.agents_pool_local_dns_config_keeper[0].id]
   }
 }
